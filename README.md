@@ -75,3 +75,46 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 控制点版次与绘图归档（独立领域）
+
+针对"测绘记录不持久化会影响点位勘误"的问题，新增与 18 个通用模块物理隔离的领域包
+`backend/app/geodetic/`，使用独立 SQLite 库（默认 `backend/runtime/geodetic_control.sqlite3`，
+可用环境变量 `GEODETIC_DB` 覆盖），前端入口为侧边栏「控制点版次」（路由 `/geodetic`）。
+
+领域规则：
+
+1. **版次持久化**：每个控制点保存逐版坐标（`point_versions`），用全局 `current_edition`
+   串起生效顺序；服务重启后从库文件恢复全部版次、勘误、交接和受理结果。
+2. **勘误幂等**：`POST /api/geodetic/errata` 必须带 `request_id`，幂等台账与勘误写入在
+   同一事务提交；同一请求号重发只回放原回执（`replayed=true`），控制点不会被多移动一次。
+3. **图框一致性**：`POST /api/geodetic/drawings` 校验图框内每个控制点的坐标与声明
+   `basis_edition` 登记坐标逐点一致。旧坐标、修正量、实测误差混搭的图框返回 409，
+   并在同一事务写入 `rejected` 拒收记录留痕，不能形成有效图框。
+4. **旧受理保留 + 补图依据**：旧版次图件仍会受理（`accepted`），但勘误落地后自动置为
+   不可发布并**追加**重绘通知，原受理时间和版次快照不改写；重绘队列见
+   `GET /api/geodetic/drawings/redraw-queue`。
+5. **交接追认**：`POST /api/geodetic/handovers`（`retroactive=true`）登记对旧成果和
+   修订依据的追认，并回写到对应坐标版；图件声明 `handover_id` 时还要核对交接版次一致。
+6. **偏移复算**：`GET /api/geodetic/drawings/{archive_no}/offsets` 按受理版次与当前版次
+   逐点复算 ΔE/ΔN/ΔH，旧比例图的比例和点位依据随时可重算。
+
+主要接口（前缀 `/api/geodetic`）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/state`、`/points/{code}/versions` | 当前版次与控制点版次链 |
+| POST | `/handovers` | 登记/追认旧成果交接 |
+| POST | `/errata` | 幂等登记并应用勘误 |
+| GET | `/errata` | 勘误台账 |
+| POST | `/drawings` | 提交比例图归档（含版次校验） |
+| GET | `/drawings`、`/drawings/redraw-queue` | 归档清单与重绘队列 |
+| GET | `/drawings/{archive_no}/offsets` | 偏移与图框依据复算 |
+| GET | `/events` | 领域事件审计流 |
+| POST | `/test/crash-after-commit?request_id=...` | 演练：事务落盘后模拟重启（生产环境关闭） |
+
+M07 场景复现（单测 `app/tests/test_geodetic.py` 已覆盖，可用 `make test-backend` 运行）：
+登记交接 → 按版次 1 提交旧比例图并受理 → 布防崩溃钩子后送达 M07 北坐标 +0.3m 勘误
+（事务已提交、回执 503）→ 重启服务 → 重发同一勘误得到幂等回执且 M07 仅移动一次 →
+旧受理进入重绘队列、受理结果保留 → 混搭图框被拒收留痕 → 按版次 2 新点位提交的图可发布 →
+两次归档均可复算偏移与图框依据。

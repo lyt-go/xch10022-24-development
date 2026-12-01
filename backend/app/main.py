@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.geodetic.router import router as geodetic_router
 from app.routers import ROUTERS
 from app.store import store
 
@@ -34,7 +35,8 @@ def overview() -> dict[str, object]:
     return store.overview()
 
 
-# 资源路由含 /api/{module}，必须放在 health / overview 之后注册，
-# 否则固定路径会被动态路径抢先匹配。
+# 控制点领域路由（固定前缀 /api/geodetic）须先于通用动态路由 /api/{module} 注册，
+# 资源路由含 /api/{module}，固定路径不能被动态路径抢先匹配。
+app.include_router(geodetic_router)
 for module in ROUTERS:
     app.include_router(module.router)
